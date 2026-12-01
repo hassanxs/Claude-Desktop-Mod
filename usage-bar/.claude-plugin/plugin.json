@@ -1,0 +1,77 @@
+{
+  "name": "usage-bar",
+  "version": "0.7.0",
+  "description": "Shows usage limits, context, Git changes, the current turn and running agents above the message box",
+  "author": { "name": "hassanxs" },
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "show_git": {
+      "type": "boolean",
+      "title": "Show Git",
+      "description": "Show the branch and changed files",
+      "default": true
+    },
+    "show_activity": {
+      "type": "boolean",
+      "title": "Show current work",
+      "description": "Show the live turn timer and the current tool",
+      "default": true
+    },
+    "show_last_turn": {
+      "type": "boolean",
+      "title": "Show last turn",
+      "description": "Show the last turn's length, model, cache and idle time",
+      "default": true
+    },
+    "show_forecast": {
+      "type": "boolean",
+      "title": "Show limit forecast",
+      "description": "Estimate when a limit fills up, if that is before it resets",
+      "default": true
+    },
+    "show_agents": {
+      "type": "boolean",
+      "title": "Show agents",
+      "description": "Show a row for each active agent",
+      "default": true
+    },
+    "max_agents": {
+      "type": "number",
+      "title": "Most agent rows",
+      "description": "How many agents to list before the rest are counted as more",
+      "default": 5,
+      "min": 1,
+      "max": 10
+    },
+    "limit_alerts": {
+      "type": "boolean",
+      "title": "Limit alerts",
+      "description": "Show a pop-up when a limit reaches the warning or high level",
+      "default": true
+    },
+    "warn_percent": {
+      "type": "number",
+      "title": "Warning level",
+      "description": "Percentage where bars turn amber and the first alert shows",
+      "default": 75,
+      "min": 1,
+      "max": 100
+    },
+    "high_percent": {
+      "type": "number",
+      "title": "High level",
+      "description": "Percentage where bars turn red and the second alert shows",
+      "default": 90,
+      "min": 1,
+      "max": 100
+    },
+    "context_warn_percent": {
+      "type": "number",
+      "title": "Context warning level",
+      "description": "Percentage of context used where the bar suggests /compact",
+      "default": 75,
+      "min": 1,
+      "max": 100
+    }
+  }
+}

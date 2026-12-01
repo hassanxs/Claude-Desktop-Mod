@@ -1,0 +1,11 @@
+{
+  "name": "claude-desktop-mod",
+  "owner": { "name": "hassanxs" },
+  "plugins": [
+    {
+      "name": "usage-bar",
+      "source": "./usage-bar",
+      "description": "Shows usage limits, context, Git changes, the current turn and running agents above the message box"
+    }
+  ]
+}

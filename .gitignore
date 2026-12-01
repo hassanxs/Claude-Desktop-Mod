@@ -1,0 +1,12 @@
+# Made by Claude Code. They can list the tools connected to your account.
+usage-bar/.claude-plugin/types/
+
+# Personal Claude Code settings
+.claude/
+
+*.log
+.env
+.env.*
+node_modules/
+.DS_Store
+Thumbs.db
