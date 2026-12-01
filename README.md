@@ -91,3 +91,7 @@ claude --plugin-dir usage-bar
 and recreate the sound. The type check needs the types Claude Code adds to
 `usage-bar/.claude-plugin/types` when it loads the mod. They are left out of this
 repository because they can list the tools connected to your own account.
+
+## License
+
+[MIT](LICENSE)
