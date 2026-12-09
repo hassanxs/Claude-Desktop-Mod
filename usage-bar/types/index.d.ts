@@ -69,6 +69,8 @@ export type Gpu = {
 }
 
 export type System = {
+  /** CPU use, 0 to 100; absent where it was not asked for. */
+  cpu?: number
   ramUsed: number
   ramTotal: number
   drive: string

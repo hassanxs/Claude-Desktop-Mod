@@ -19,9 +19,12 @@ Anthropic.
   model and cache use of recent turns.
 - **Agents:** a row for each active agent, with its time, tokens, model, token
   graph, estimated cost and progress.
-- **Git and PC:** branch, changes and unpublished commits, plus GPU, RAM and disk
-  use.
+- **Git:** branch, changes and unpublished commits.
+- **PC:** CPU, GPU, GPU memory, GPU temperature, RAM and disk as bars. They have
+  their own colors and levels, green, yellow and red by default.
 - **Alerts:** in-app pop-ups, and on Windows, notifications, sounds and speech.
+  CPU, GPU, GPU memory and RAM can beep once at one level and twice at a higher
+  one. Each level is yours to set.
 - **Saved prompts:** one click puts a prompt in the message box. It is never sent
   for you.
 - **Settings:** click **⚙** to choose what is shown. There are presets, color
@@ -59,7 +62,7 @@ command.
   update may break this one. It was built and tested with version 2.1.330.
 - Limits need a Claude subscription, and appear after Claude's first response.
 - GPU details need an NVIDIA GPU and `nvidia-smi`.
-- RAM, disk, notifications, sounds and speech need Windows.
+- CPU, RAM, disk, notifications, sounds, speech and beeps need Windows.
 
 ## Privacy
 
@@ -88,7 +91,7 @@ claude --plugin-dir usage-bar
 ```
 
 [`tools`](tools) has scripts that check types, check that every setting is used,
-and recreate the sound. The type check needs the types Claude Code adds to
+and recreate the sounds. The type check needs the types Claude Code adds to
 `usage-bar/.claude-plugin/types` when it loads the mod. They are left out of this
 repository because they can list the tools connected to your own account.
 

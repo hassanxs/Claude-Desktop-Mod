@@ -47,6 +47,7 @@ import {
   MAX_PROMPTS,
   moved,
   NUMBERS,
+  PC_PALETTE,
   PRESETS,
   presetPrefs,
   ROWS,
@@ -56,7 +57,7 @@ import {
   TEXTS,
   TOGGLES,
 } from './settings'
-import type { RowId } from './settings'
+import type { RowId, Settings } from './settings'
 
 
 const SETTINGS_PANE = 'usage-bar-settings'
@@ -371,7 +372,7 @@ const NOISES = {
   },
 } as const
 
-type Noise = { hasSound: boolean; words: string }
+type Noise = { hasSound: boolean; words: string; beeps?: number }
 const noises: Noise[] = []
 const notices: string[] = []
 
@@ -382,6 +383,7 @@ async function playNoise(
   options: PluginOptions,
   noise: Noise,
 ): Promise<boolean> {
+  if (noise.beeps !== undefined) return playBeeps($, noise.beeps)
   const set = await currentSettings($, options)
   const words = [...noise.words].slice(0, MAX_SPOKEN).join('')
   const ran = await $.process.run(
@@ -409,6 +411,31 @@ async function playNoise(
         USAGE_BAR_WORDS: words,
         USAGE_BAR_VOICE: set.voice === 'default' ? '' : set.voice,
         USAGE_BAR_VOLUME: String(set.speech_volume),
+      },
+      timeoutMs: NOISE_TIMEOUT_MS,
+    },
+  )
+  return ran.exitCode === 0
+}
+
+// The same fixed command each time: only the count passes beside it.
+async function playBeeps($: EngineInterface, count: number): Promise<boolean> {
+  const ran = await $.process.run(
+    [
+      'powershell.exe',
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      "$ErrorActionPreference = 'Stop'; " +
+        '$p = New-Object System.Media.SoundPlayer $env:USAGE_BAR_BEEP; ' +
+        '$p.Load(); ' +
+        'for ($i = 0; $i -lt [int]$env:USAGE_BAR_BEEPS; $i++) { ' +
+        '$p.PlaySync(); Start-Sleep -Milliseconds 120 }',
+    ],
+    {
+      env: {
+        USAGE_BAR_BEEP: `${$.plugin.root}/sounds/beep.wav`,
+        USAGE_BAR_BEEPS: String(Math.max(1, Math.min(3, Math.round(count)))),
       },
       timeoutMs: NOISE_TIMEOUT_MS,
     },
@@ -706,7 +733,10 @@ async function readGpu($: EngineInterface): Promise<Gpu | null> {
   return { use, memoryUsed, memoryTotal, temperature }
 }
 
-async function readSystem($: EngineInterface): Promise<System | null> {
+async function readSystem(
+  $: EngineInterface,
+  hasCpu: boolean,
+): Promise<System | null> {
   // One letter and nothing else of the path goes in the command.
   const drive = /^([a-z]):/i.exec(await $.session.cwd())?.[1] ?? 'C'
   const ran = await $.process.run(
@@ -717,54 +747,220 @@ async function readSystem($: EngineInterface): Promise<System | null> {
       '-Command',
       '$o = Get-CimInstance Win32_OperatingSystem; ' +
         `$d = [IO.DriveInfo]::new('${drive}'); ` +
-        "'{0},{1},{2},{3}' -f $o.TotalVisibleMemorySize, $o.FreePhysicalMemory, " +
-        '$d.TotalSize, $d.AvailableFreeSpace',
+        // The same in any Windows language, where counter names are not.
+        '$c = -1; if ($env:USAGE_BAR_CPU) { $c = (Get-CimInstance ' +
+        "Win32_PerfFormattedData_PerfOS_Processor -Filter 'Name=''_Total''')" +
+        '.PercentProcessorTime }; ' +
+        "'{0},{1},{2},{3},{4}' -f $o.TotalVisibleMemorySize, $o.FreePhysicalMemory, " +
+        '$d.TotalSize, $d.AvailableFreeSpace, $c',
     ],
-    { timeoutMs: PC_TIMEOUT_MS },
+    {
+      env: { USAGE_BAR_CPU: hasCpu ? '1' : '' },
+      timeoutMs: PC_TIMEOUT_MS,
+    },
   )
   const values = readNumbers(ran.stdout)
-  if (ran.exitCode !== 0 || !isWhole(values, 4)) return null
-  const [ramKb = 0, freeKb = 0, diskTotal = 0, diskFree = 0] = values
+  if (ran.exitCode !== 0 || !isWhole(values, 5)) return null
+  const [ramKb = 0, freeKb = 0, diskTotal = 0, diskFree = 0, cpu = -1] = values
   return {
     ramUsed: (ramKb - freeKb) * 1024,
     ramTotal: ramKb * 1024,
     drive: drive.toUpperCase(),
     diskFree,
     diskTotal,
+    ...(cpu >= 0 ? { cpu: Math.min(100, cpu) } : {}),
   }
 }
 
-// Both programs only read, and neither runs while nothing would show them.
-async function refreshGpu(
-  $: EngineInterface,
-  options: PluginOptions,
-) {
-  const set = await currentSettings($, options)
-  const isShown = set.show_gpu || set.show_gpu_memory || set.show_gpu_temp
-  if (!isShown || (await read($, isCompact)) || busy.has('gpu')) return
-  busy.add('gpu')
-  try {
-    const found = await readGpu($).catch(() => null)
-    await update($, gpu, () => found)
-  } finally {
-    busy.delete('gpu')
+// What must be read: what is shown in the full view, and what may beep in any.
+const pcNeeds = (set: Settings, isSmall: boolean) => {
+  const isFull = !isSmall
+  return {
+    gpu:
+      (isFull && (set.show_gpu || set.show_gpu_memory || set.show_gpu_temp)) ||
+      set.beep_gpu ||
+      set.beep_gpu_memory,
+    system:
+      (isFull && (set.show_cpu || set.show_ram || set.show_disk)) ||
+      set.beep_cpu ||
+      set.beep_ram,
+    cpu: (isFull && set.show_cpu) || set.beep_cpu,
   }
 }
 
-async function refreshSystem(
+const isNumber = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isFinite(value)
+
+// A reading another session saved: undefined where there is none to use.
+const sharedGpu = (value: unknown): Gpu | null | undefined => {
+  if (value === null) return null
+  if (!isRecord(value)) return undefined
+  const { use, memoryUsed, memoryTotal, temperature } = value
+  return [use, memoryUsed, memoryTotal, temperature].every(isNumber)
+    ? ({ use, memoryUsed, memoryTotal, temperature } as Gpu)
+    : undefined
+}
+
+const sharedSystem = (value: unknown): System | null | undefined => {
+  if (value === null) return null
+  if (!isRecord(value)) return undefined
+  const { ramUsed, ramTotal, drive, diskFree, diskTotal, cpu } = value
+  if (![ramUsed, ramTotal, diskFree, diskTotal].every(isNumber)) return undefined
+  if (typeof drive !== 'string' || (cpu !== undefined && !isNumber(cpu))) {
+    return undefined
+  }
+  return {
+    ramUsed,
+    ramTotal,
+    drive,
+    diskFree,
+    diskTotal,
+    ...(cpu === undefined ? {} : { cpu }),
+  } as System
+}
+
+// Open sessions read the same PC: one reading serves them all for a while.
+async function freshShared(
+  $: EngineInterface,
+  key: string,
+  now: number,
+  maxAgeMs: number,
+): Promise<unknown> {
+  const saved = await $.store.get(key).catch(() => undefined)
+  if (!isRecord(saved) || !isNumber(saved.at)) return undefined
+  return now - saved.at < maxAgeMs && now >= saved.at ? saved.value : undefined
+}
+
+// Both programs only read, and neither runs while nothing needs them. Forced,
+// a reading is taken here and now, as after a change of settings.
+async function refreshPc(
   $: EngineInterface,
   options: PluginOptions,
+  isForced = false,
 ) {
   const set = await currentSettings($, options)
-  const isShown = set.show_ram || set.show_disk
-  if (!isShown || (await read($, isCompact)) || busy.has('system')) return
-  busy.add('system')
-  try {
-    const found = await readSystem($).catch(() => null)
-    await update($, system, () => found)
-  } finally {
-    busy.delete('system')
+  const need = pcNeeds(set, await read($, isCompact))
+  const now = await $.clock.now()
+  const maxAge = set.pc_check_seconds * 1000
+  const drive = /^([a-z]):/i.exec(await $.session.cwd())?.[1]?.toUpperCase() ?? 'C'
+
+  if (need.gpu && !busy.has('gpu')) {
+    busy.add('gpu')
+    try {
+      const shared = isForced
+        ? undefined
+        : sharedGpu(await freshShared($, 'pcGpu', now, maxAge))
+      const found =
+        shared !== undefined ? shared : await readGpu($).catch(() => null)
+      if (shared === undefined) {
+        await $.store.set('pcGpu', { at: now, value: found }).catch(() => undefined)
+      }
+      await update($, gpu, () => found)
+    } finally {
+      busy.delete('gpu')
+    }
   }
+
+  if (need.system && !busy.has('system')) {
+    busy.add('system')
+    try {
+      const saved = isForced
+        ? undefined
+        : sharedSystem(await freshShared($, 'pcSystem', now, maxAge))
+      // Another folder's drive, or one with no CPU when it is wanted, will not do.
+      const shared =
+        saved === undefined ||
+        (saved !== null &&
+          (saved.drive !== drive || (need.cpu && saved.cpu === undefined)))
+          ? undefined
+          : saved
+      const found =
+        shared !== undefined
+          ? shared
+          : await readSystem($, need.cpu).catch(() => null)
+      if (shared === undefined) {
+        await $.store
+          .set('pcSystem', { at: now, value: found })
+          .catch(() => undefined)
+      }
+      await update($, system, () => found)
+    } finally {
+      busy.delete('system')
+    }
+  }
+
+  await checkBeeps($, options)
+}
+
+const BEEPS = [
+  { key: 'cpu', toggle: 'beep_cpu', name: 'CPU' },
+  { key: 'gpu', toggle: 'beep_gpu', name: 'GPU' },
+  { key: 'gpu_memory', toggle: 'beep_gpu_memory', name: 'GPU memory' },
+  { key: 'ram', toggle: 'beep_ram', name: 'RAM' },
+] as const
+// A reading must drop this far below a level before it beeps for it again.
+const REARM_POINTS = 5
+// Another session that beeped for the same reading this recently speaks for all.
+const BEEP_SHARE_MS = 60_000
+const beepLevels: Record<string, number> = {}
+
+const pcPercents = (card: Gpu | null, pc: System | null) => ({
+  cpu: pc?.cpu,
+  gpu: card?.use,
+  gpu_memory:
+    card !== null && card.memoryTotal > 0
+      ? (card.memoryUsed / card.memoryTotal) * 100
+      : undefined,
+  ram: pc !== null && pc.ramTotal > 0 ? (pc.ramUsed / pc.ramTotal) * 100 : undefined,
+})
+
+async function checkBeeps($: EngineInterface, options: PluginOptions) {
+  const set = await currentSettings($, options)
+  const values = pcPercents(await read($, gpu), await read($, system))
+  for (const { key, toggle } of BEEPS) {
+    const value = values[key]
+    if (!set[toggle] || value === undefined) {
+      beepLevels[key] = 0
+      continue
+    }
+    const before = beepLevels[key] ?? 0
+    let level = value >= set.beep_twice ? 2 : value >= set.beep_once ? 1 : 0
+    // Hovering just under a level is not leaving it.
+    if (level < before) {
+      const floor = before === 2 ? set.beep_twice : set.beep_once
+      if (value > floor - REARM_POINTS) level = before
+    }
+    beepLevels[key] = level
+    if (level > before) await beep($, options, key, level)
+  }
+}
+
+async function beep(
+  $: EngineInterface,
+  options: PluginOptions,
+  reading: string,
+  count: number,
+) {
+  // A session nobody is looking at, like a background one, stays quiet.
+  if ((await $.session.surfaces()).length === 0) return
+  const now = await $.clock.now()
+  const saved = await $.store.get('lastBeeps').catch(() => undefined)
+  const all: Record<string, unknown> = isRecord(saved) ? { ...saved } : {}
+  const last = all[reading]
+  if (
+    isRecord(last) &&
+    last.count === count &&
+    isNumber(last.at) &&
+    now - last.at < BEEP_SHARE_MS &&
+    now >= last.at
+  ) {
+    return
+  }
+  all[reading] = { count, at: now }
+  await $.store.set('lastBeeps', all).catch(() => undefined)
+  if (noises.length >= MAX_NOISES) return
+  noises.push({ hasSound: false, words: '', beeps: count })
+  await playNoises($, options)
 }
 
 // `summary` is estimated on this PC: the detailed count would send requests.
@@ -1009,8 +1205,7 @@ async function refreshAll(
 ) {
   await Promise.all([
     refreshGit($, options),
-    refreshGpu($, options),
-    refreshSystem($, options),
+    refreshPc($, options, true),
     refreshBreakdown($, options),
     loadDays($, options),
   ])
@@ -1094,8 +1289,8 @@ async function runCommand(
 
 const REFRESH_MS = 30_000
 const GIT_MS = 60_000
-const GPU_MS = 30_000
-const SYSTEM_MS = 60_000
+// How often the PC timer looks whether a reading is due, by its setting.
+const PC_TICK_MS = 5_000
 const AGENTS_MS = 5_000
 // An agent's status settles just after its turn event, so look again then.
 const SETTLE_MS = 1_500
@@ -1103,11 +1298,20 @@ const RECENT_TURNS = 10
 const GIB = 1024 ** 3
 
 const gigabytes = (bytes: number) => (bytes / GIB).toFixed(0)
+
+type PcItem = {
+  key: string
+  label: string
+  percent: number
+  value?: string
+  detail: string
+}
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`
 
 export const register: Register = (on, options) => {
   let turnTimer: Timer | undefined
   let hadAgents = false
+  let lastPcCheck = 0
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -1133,11 +1337,14 @@ export const register: Register = (on, options) => {
     $.clock.every(GIT_MS, () => {
       void refreshGit($, options)
     })
-    $.clock.every(GPU_MS, () => {
-      void refreshGpu($, options)
-    })
-    $.clock.every(SYSTEM_MS, () => {
-      void refreshSystem($, options)
+    $.clock.every(PC_TICK_MS, () => {
+      void (async () => {
+        const now = await $.clock.now()
+        const set = await currentSettings($, options)
+        if (now - lastPcCheck < set.pc_check_seconds * 1000) return
+        lastPcCheck = now
+        await refreshPc($, options)
+      })()
     })
     // Agents' times and tokens move while one is active, and once after.
     $.clock.every(AGENTS_MS, () => {
@@ -1574,6 +1781,13 @@ export const register: Register = (on, options) => {
                   }
                 />
                 <Button
+                  key="try-beep"
+                  label="Test beeps"
+                  onPress={() =>
+                    tryNoise($, options, { hasSound: false, words: '', beeps: 2 })
+                  }
+                />
+                <Button
                   key="try-speech"
                   label="Test speech"
                   onPress={() =>
@@ -1587,7 +1801,9 @@ export const register: Register = (on, options) => {
               <Text size="footnote" dimColor>
                 These need Windows. Presets never change these settings. Turns
                 you stop make no sound. For limits, that limit's alert must also
-                be on, and Minimal turns it off. Each open session plays its own.
+                be on, and Minimal turns it off. Each open session plays its own,
+                but one beep is shared by them all. A reading beeps again only
+                after it drops 5 points below that level.
               </Text>
             </Box>
           )}
@@ -1680,9 +1896,10 @@ export const register: Register = (on, options) => {
           )}
           {open === 'PC' && (
             <Text size="footnote" dimColor>
-              GPU items need an NVIDIA GPU, and are checked every 30 seconds. RAM
-              and disk need Windows, and are checked every minute. Nothing is
-              checked in Compact view.
+              GPU items need an NVIDIA GPU. CPU, RAM and disk need Windows.
+              Compact view checks only what can beep. Open sessions share
+              readings. These colors and levels are for PC bars, not Claude
+              usage. Beeps are in Sounds.
             </Text>
           )}
           {open === 'Compact' && (
@@ -1985,10 +2202,7 @@ export const register: Register = (on, options) => {
           onPress={async () => {
             await setCompact($, !isSmall)
             // The PC is not checked in the small view: read it anew.
-            await Promise.all([
-              refreshGpu($, options),
-              refreshSystem($, options),
-            ])
+            await refreshPc($, options, true)
           }}
         />
         <Button
@@ -2054,7 +2268,12 @@ export const register: Register = (on, options) => {
       )
     }
 
-    const bar = (percent: number, label: string, base: number) => {
+    const bar = (
+      percent: number,
+      label: string,
+      base: number,
+      paint: (percent: number) => string = fill,
+    ) => {
       const width = Math.round((base * set.bar_length) / 100)
       const height = set.bar_thickness
       const used = clamp(percent) / 100
@@ -2063,7 +2282,7 @@ export const register: Register = (on, options) => {
         const filled = Math.round(used * cells)
         return (
           <Text>
-            <Text color={fill(percent)}>{'━'.repeat(filled)}</Text>
+            <Text color={paint(percent)}>{'━'.repeat(filled)}</Text>
             <Text dimColor>{'─'.repeat(cells - filled)}</Text>
           </Text>
         )
@@ -2072,7 +2291,7 @@ export const register: Register = (on, options) => {
       const source =
         `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">` +
         `<rect width="${width}" height="${height}" rx="${height / 2}" fill="#808080" fill-opacity="0.35"/>` +
-        `<rect width="${(used * width).toFixed(1)}" height="${height}" rx="${height / 2}" fill="${fill(percent)}"/></svg>`
+        `<rect width="${(used * width).toFixed(1)}" height="${height}" rx="${height / 2}" fill="${paint(percent)}"/></svg>`
       return (
         <Svg
           source={source}
@@ -2156,6 +2375,67 @@ export const register: Register = (on, options) => {
           {`${rowIcon(symbol)}${words.join(' · ')}`}
         </Text>
       )
+
+    // The PC's own levels and colors, apart from Claude usage's.
+    const pcFill = (percent: number) =>
+      PC_PALETTE[
+        percent >= set.pc_high
+          ? set.pc_color_high
+          : percent >= set.pc_warn
+            ? set.pc_color_warn
+            : set.pc_color_normal
+      ] ?? set.colors.normal
+
+    const pcItems = (): PcItem[] => [
+      ...(set.show_cpu && pc?.cpu !== undefined
+        ? [{ key: 'cpu', label: 'CPU', percent: pc.cpu, detail: '' }]
+        : []),
+      ...(set.show_gpu && card !== null
+        ? [{ key: 'gpu', label: 'GPU', percent: card.use, detail: '' }]
+        : []),
+      ...(set.show_gpu_memory && card !== null && card.memoryTotal > 0
+        ? [
+            {
+              key: 'gpu-memory',
+              label: 'GPU memory',
+              percent: (card.memoryUsed / card.memoryTotal) * 100,
+              detail: `${(card.memoryUsed / 1024).toFixed(1)} / ${(card.memoryTotal / 1024).toFixed(1)} GB`,
+            },
+          ]
+        : []),
+      // Degrees, with the levels read as degrees too.
+      ...(set.show_gpu_temp && card !== null
+        ? [
+            {
+              key: 'gpu-temp',
+              label: 'GPU temp',
+              percent: card.temperature,
+              value: `${Math.round(card.temperature)}°C`,
+              detail: '',
+            },
+          ]
+        : []),
+      ...(set.show_ram && pc !== null && pc.ramTotal > 0
+        ? [
+            {
+              key: 'ram',
+              label: 'RAM',
+              percent: (pc.ramUsed / pc.ramTotal) * 100,
+              detail: `${gigabytes(pc.ramUsed)} / ${gigabytes(pc.ramTotal)} GB`,
+            },
+          ]
+        : []),
+      ...(set.show_disk && pc !== null && pc.diskTotal > 0
+        ? [
+            {
+              key: 'disk',
+              label: `Disk ${pc.drive}:`,
+              percent: (1 - pc.diskFree / pc.diskTotal) * 100,
+              detail: `${gigabytes(pc.diskFree)} GB free`,
+            },
+          ]
+        : []),
+    ]
 
     const rows: Record<RowId, () => JSX.Element | null> = {
       prompts: () =>
@@ -2496,8 +2776,39 @@ export const register: Register = (on, options) => {
         )
       },
 
-      pc: () =>
-        quiet(set.icon_pc, [
+      pc: () => {
+        if (set.pc_bars) {
+          const items = pcItems()
+          return items.length === 0 ? null : (
+            <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
+              {items.map((one, index) => (
+                <Box
+                  key={`pc-${one.key}`}
+                  flexDirection="row"
+                  alignItems="center"
+                  columnGap={1}
+                >
+                  <Text size={size}>
+                    {index === 0 ? `${rowIcon(set.icon_pc)}${one.label}` : one.label}
+                  </Text>
+                  {bar(one.percent, one.label, 60, pcFill)}
+                  <Text size={size} tabular>
+                    {one.value ?? `${Math.round(one.percent)}%`}
+                  </Text>
+                  {one.detail !== '' && (
+                    <Text size={size} dimColor tabular>
+                      {one.detail}
+                    </Text>
+                  )}
+                </Box>
+              ))}
+            </Box>
+          )
+        }
+        return quiet(set.icon_pc, [
+          ...(set.show_cpu && pc?.cpu !== undefined
+            ? [`CPU ${Math.round(pc.cpu)}%`]
+            : []),
           ...(set.show_gpu && card !== null ? [`GPU ${card.use}%`] : []),
           ...(set.show_gpu_memory && card !== null
             ? [
@@ -2515,7 +2826,8 @@ export const register: Register = (on, options) => {
                 `${pc.drive}: ${gigabytes(pc.diskFree)} of ${gigabytes(pc.diskTotal)} GB free`,
               ]
             : []),
-        ]),
+        ])
+      },
 
       agents: () => {
         if (active.length === 0 && finished.length === 0) return null

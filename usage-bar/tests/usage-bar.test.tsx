@@ -117,6 +117,11 @@ const engine = (on: On, stored: Record<string, unknown> = {}) => {
     isCommandRefused: false,
     isCopyRefused: false,
     isPcBroken: false,
+    cpu: 37,
+    gpuLine: '12, 2048, 8192, 47.97',
+    beeps: [] as number[],
+    beepSounds: new Set<string>(),
+    isBeepBroken: false,
     cwd: '/work',
     cost: 0.3,
     pcRuns: [] as (readonly string[])[],
@@ -201,6 +206,19 @@ const engine = (on: On, stored: Record<string, unknown> = {}) => {
   })
   on('vcs.status', () => world.status)
   on('process.run', async (_, e) => {
+    if (e.argv.join(' ').includes('USAGE_BAR_BEEP')) {
+      world.beeps.push(Number(e.init?.env?.USAGE_BAR_BEEPS))
+      world.beepSounds.add(e.init?.env?.USAGE_BAR_BEEP ?? '')
+      return {
+        value: {
+          exitCode: world.isBeepBroken ? 1 : 0,
+          stdout: '',
+          stderr: '',
+          isStdoutTruncated: false,
+          isStderrTruncated: false,
+        },
+      }
+    }
     if (e.argv.join(' ').includes('NotifyIcon')) {
       world.notices.push({ ...e.init?.env })
       world.noticeCommands.add(e.argv.join(' '))
@@ -236,8 +254,10 @@ const engine = (on: On, stored: Record<string, unknown> = {}) => {
           exitCode: 0,
           stdout:
             e.argv[0] === 'nvidia-smi'
-              ? '12, 2048, 8192, 47.97\n'
-              : '32961912,10009712,1021622349824,162459312128\r\n',
+              ? `${world.gpuLine}\n`
+              : `32961912,10009712,1021622349824,162459312128,${
+                  e.init?.env?.USAGE_BAR_CPU ? world.cpu : -1
+                }\r\n`,
           stderr: '',
           isStdoutTruncated: false,
           isStderrTruncated: false,
@@ -910,7 +930,7 @@ test('presets change what is shown and keep the look', async ($, on) => {
 
   await pane.press({ key: 'preset-Everything' })
   expect(await bar.find({ key: 'copy-path' })).toBeDefined()
-  expect(await bar.find({ type: 'Text', text: /GPU 12%/ })).toBeDefined()
+  expect(await bar.find({ type: 'Text', text: /^GPU$/ })).toBeDefined()
   expect(world.details).toEqual(['summary'])
 
   await pane.press({ key: 'preset-Balanced' })
@@ -1012,7 +1032,7 @@ test('Everything has an icon on every row, on every surface', async ($, on) => {
       /^📜 Recent: /,
       /^🔧 Most used: Edit 1/,
       /^📊 Today: /,
-      /^💻 GPU/,
+      /^💻 CPU$/,
       /^⏳ Researcher 1$/,
     ]) {
       expect(await bar.find({ type: 'Text', text })).toBeDefined()
@@ -1024,7 +1044,7 @@ test('Everything has an icon on every row, on every surface', async ($, on) => {
   await pane.press({ key: 'section-Icons' })
   await pane.input({ key: 'text-icon_pc', text: '🎮' })
   const bar = await $.ui.mount({ ...BUSY, surface: 'desktop' })
-  expect(await bar.find({ type: 'Text', text: /^🎮 GPU/ })).toBeDefined()
+  expect(await bar.find({ type: 'Text', text: /^🎮 CPU$/ })).toBeDefined()
   await pane.press({ key: 'toggle-show_icons' })
   expect(await bar.find({ type: 'Text', text: ICONS })).toBe(undefined)
   await pane.press({ key: 'toggle-show_icons' })
@@ -1444,6 +1464,251 @@ test('damaged prompts are dropped, the rest kept, and eight is the most', async 
   await bar.unmount()
 })
 
+const PC_ALL = {
+  pc_bars: true,
+  show_cpu: true,
+  show_gpu: true,
+  show_gpu_memory: true,
+  show_gpu_temp: true,
+  show_ram: true,
+  show_disk: true,
+}
+
+const fillOf = async (
+  bar: { find: (query: { type: 'Svg'; key?: string }) => Promise<unknown> },
+  ui: { findAll: (query: { type: 'Svg' }) => Promise<{ props: Record<string, unknown> }[]> },
+  label: string,
+) => {
+  const all = await ui.findAll({ type: 'Svg' })
+  const one = all.find(each => String(each.props.alt).startsWith(`${label}:`))
+  return /fill="(#[0-9a-f]{6})"\/><\/svg>$/.exec(String(one?.props.source))?.[1]
+}
+
+test('every PC reading is a bar, in its own colors, on every surface', async ($, on) => {
+  const { world, clock } = engine(on, { prefs: { ...PC_ALL, theme: 'violet' } })
+  world.cwd = 'D:\\Projects'
+  world.cpu = 37
+  world.gpuLine = '55, 6144, 8192, 72'
+  await $.session.start(START)
+  await clock.settle()
+
+  for (const surface of SURFACES) {
+    const bar = await $.ui.mount({ ...BAND, surface })
+    for (const text of [
+      /^💻 CPU$|^CPU$/,
+      /^37%$/,
+      /^GPU$/,
+      /^55%$/,
+      /^GPU memory$/,
+      /^6\.0 \/ 8\.0 GB$/,
+      /^GPU temp$/,
+      /^72°C$/,
+      /^RAM$/,
+      /^22 \/ 31 GB$/,
+      /^Disk D:$/,
+      /^151 GB free$/,
+    ]) {
+      expect(await bar.find({ type: 'Text', text })).toBeDefined()
+    }
+    await bar.unmount()
+  }
+
+  // Green under 50, yellow to 70, red from 70; the Claude bars keep their theme.
+  const ui = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await fillOf(ui, ui, 'CPU')).toBe('#3b9150')
+  expect(await fillOf(ui, ui, 'GPU')).toBe('#e0a800')
+  expect(await fillOf(ui, ui, 'RAM')).toBe('#e0a800')
+  expect(await fillOf(ui, ui, 'GPU temp')).toBe('#e5484d')
+  expect(await fillOf(ui, ui, 'Disk D:')).toBe('#e5484d')
+  expect(await fillOf(ui, ui, 'Context')).toBe('#8b5cf6')
+
+  // Each color and level is the person's to choose.
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'section-PC' })
+  await pane.select({ key: 'choice-pc_color_normal', value: 'blue' })
+  await pane.select({ key: 'choice-pc_color_warn', value: 'orange' })
+  await pane.press({ key: 'more-pc_warn' })
+  await pane.press({ key: 'more-pc_warn' })
+  expect(await fillOf(ui, ui, 'CPU')).toBe('#2f7de1')
+  expect(await fillOf(ui, ui, 'GPU')).toBe('#2f7de1')
+  expect(await fillOf(ui, ui, 'RAM')).toBe('#ea7317')
+  // Yellow never goes past red.
+  for (let i = 0; i < 12; i++) await pane.press({ key: 'more-pc_warn' })
+  expect(await pane.find({ type: 'Text', text: /^70%$/ })).toBeDefined()
+  await pane.unmount()
+  await ui.unmount()
+})
+
+test('one beep at 50, two at 60, and again only after a real drop', async ($, on) => {
+  const { world, clock } = engine(on, saved('beep_cpu', 'beep_gpu'))
+  world.cpu = 10
+  world.gpuLine = '10, 2048, 8192, 40'
+  await $.session.start(START)
+  await clock.settle()
+  const at = async (cpu: number) => {
+    world.cpu = cpu
+    await clock.advance(70_000)
+  }
+
+  await at(55)
+  expect(world.beeps).toEqual([1])
+  await at(58)
+  await at(52)
+  expect(world.beeps).toEqual([1])
+  await at(65)
+  expect(world.beeps).toEqual([1, 2])
+  // Just under the level is not leaving it.
+  await at(57)
+  await at(61)
+  expect(world.beeps).toEqual([1, 2])
+  // Well under it is; the next rise beeps again.
+  await at(54)
+  await at(62)
+  expect(world.beeps).toEqual([1, 2, 2])
+  await at(20)
+  await at(90)
+  expect(world.beeps).toEqual([1, 2, 2, 2])
+
+  // GPU has its own.
+  world.gpuLine = '51, 2048, 8192, 40'
+  await clock.advance(70_000)
+  expect(world.beeps).toEqual([1, 2, 2, 2, 1])
+  expect([...world.beepSounds].every(one => one.endsWith('sounds/beep.wav'))).toBe(
+    true,
+  )
+  expect(world.noises).toEqual([])
+})
+
+test('beeps are off by default, and no preset turns them on', async ($, on) => {
+  const { world, clock } = engine(on)
+  world.cpu = 95
+  world.gpuLine = '95, 8000, 8192, 90'
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  for (const preset of ['Everything', 'Minimal', 'Balanced', 'Everything']) {
+    await pane.press({ key: `preset-${preset}` })
+  }
+  await $.session.start(START)
+  await clock.advance(120_000)
+  expect(world.beeps).toEqual([])
+  await pane.unmount()
+})
+
+test('levels and readings to beep for are the person\'s to choose', async ($, on) => {
+  const { world, clock } = engine(on, {
+    prefs: { beep_ram: true, beep_once: 60, beep_twice: 65 },
+  })
+  await $.session.start(START)
+  await clock.settle()
+  // RAM is about 70% used: over both levels at once, so two beeps.
+  expect(world.beeps).toEqual([2])
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'section-Sounds' })
+  for (let i = 0; i < 12; i++) await pane.press({ key: 'less-beep_twice' })
+  expect(await pane.find({ type: 'Text', text: /^60%$/ })).toBeDefined()
+  for (let i = 0; i < 12; i++) await pane.press({ key: 'more-beep_once' })
+  expect(
+    (await pane.findAll({ type: 'Text', text: /^60%$/ })).length,
+  ).toBe(2)
+  await pane.unmount()
+})
+
+test('one beep is shared by every open session', async ($, on) => {
+  const { world, clock, store } = engine(on, saved('beep_cpu'))
+  world.cpu = 10
+  await $.session.start(START)
+  await clock.settle()
+  // Another session beeped for this level a moment ago.
+  store.set('lastBeeps', JSON.stringify({ cpu: { count: 1, at: NOW } }))
+  world.cpu = 55
+  await clock.advance(70_000)
+  expect(world.beeps).toEqual([])
+  // A higher level is news.
+  world.cpu = 65
+  await clock.advance(70_000)
+  expect(world.beeps).toEqual([2])
+})
+
+test('a session nobody is looking at stays quiet', async ($, on) => {
+  const { world, clock } = engine(on, saved('beep_cpu'))
+  world.surfaces = []
+  world.cpu = 99
+  await $.session.start(START)
+  await clock.advance(70_000)
+  expect(world.beeps).toEqual([])
+})
+
+test('the PC is read as often as chosen, and readings are shared', async ($, on) => {
+  const { world, clock, store } = engine(on, {
+    prefs: { show_gpu: true, pc_check_seconds: 60 },
+  })
+  await $.session.start(START)
+  await clock.settle()
+  const first = world.pcRuns.length
+  expect(first).toBe(1)
+  await clock.advance(55_000)
+  expect(world.pcRuns.length).toBe(1)
+  await clock.advance(10_000)
+  expect(world.pcRuns.length).toBe(2)
+
+  // Another session's fresh reading is used as it is.
+  store.set(
+    'pcGpu',
+    JSON.stringify({
+      at: NOW + 120_000,
+      value: { use: 88, memoryUsed: 1024, memoryTotal: 8192, temperature: 50 },
+    }),
+  )
+  await clock.advance(60_000)
+  expect(world.pcRuns.length).toBe(2)
+  const bar = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await bar.find({ type: 'Text', text: /^88%$/ })).toBeDefined()
+  await bar.unmount()
+})
+
+test('Compact view checks only what can beep', async ($, on) => {
+  const { world, clock } = engine(on, {
+    isCompact: true,
+    prefs: { show_gpu: true, show_ram: true },
+  })
+  await $.session.start(START)
+  await clock.advance(120_000)
+  expect(world.pcRuns).toEqual([])
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'section-Sounds' })
+  await pane.press({ key: 'toggle-beep_cpu' })
+  await clock.advance(20_000)
+  // Only Windows, for the CPU: nothing for the GPU, which cannot beep.
+  expect(world.pcRuns.length).toBeGreaterThan(0)
+  expect(world.pcRuns.every(argv => argv[0] === 'powershell.exe')).toBe(true)
+  await pane.unmount()
+})
+
+test('the beep test plays two, and says if it cannot', async ($, on) => {
+  const { world } = engine(on)
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'section-Sounds' })
+  await pane.press({ key: 'try-beep' })
+  expect(world.beeps).toEqual([2])
+  expect(world.toasts).toEqual([])
+  world.isBeepBroken = true
+  await pane.press({ key: 'try-beep' })
+  expect(world.toasts).toEqual(['Windows could not play it'])
+  await pane.unmount()
+})
+
+test('CPU is asked of Windows only when it is wanted', async ($, on) => {
+  const { world, clock } = engine(on, saved('show_ram'))
+  world.cwd = 'C:\\work'
+  await $.session.start(START)
+  await clock.settle()
+  const bar = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await bar.find({ type: 'Text', text: /^CPU$/ })).toBe(undefined)
+  expect(await bar.find({ type: 'Text', text: /^RAM$/ })).toBeDefined()
+  await bar.unmount()
+})
+
 test('rows move, stop at the ends, and stay after a restart', async ($, on) => {
   engine(on)
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
@@ -1821,6 +2086,8 @@ test('PC checks run only when on and in the full view', async ($, on) => {
 
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
   await pane.press({ key: 'section-PC' })
+  // As words, the way it was before the bars.
+  await pane.press({ key: 'toggle-pc_bars' })
   for (const key of ['gpu', 'gpu_memory', 'gpu_temp', 'ram', 'disk']) {
     await pane.press({ key: `toggle-show_${key}` })
   }

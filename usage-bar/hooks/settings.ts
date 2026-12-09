@@ -81,6 +81,8 @@ export const TOGGLES = [
   toggle('show_unpublished', 'Git', 'Unpublished commits', false),
   toggle('show_project', 'Git', 'Project name, icon and color', true),
 
+  toggle('pc_bars', 'PC', 'Show as bars', true, true),
+  toggle('show_cpu', 'PC', 'CPU use', false),
   toggle('show_gpu', 'PC', 'GPU use', false),
   toggle('show_gpu_memory', 'PC', 'GPU memory', false),
   toggle('show_gpu_temp', 'PC', 'GPU temperature', false),
@@ -105,6 +107,10 @@ export const TOGGLES = [
   toggle('speak_turn', 'Sounds', 'Speech: Claude finishes', false),
   toggle('speak_agent', 'Sounds', 'Speech: an agent finishes', false),
   toggle('speak_limit', 'Sounds', 'Speech: near a limit', false),
+  toggle('beep_cpu', 'Sounds', 'Beep: CPU use', false),
+  toggle('beep_gpu', 'Sounds', 'Beep: GPU use', false),
+  toggle('beep_gpu_memory', 'Sounds', 'Beep: GPU memory', false),
+  toggle('beep_ram', 'Sounds', 'Beep: RAM', false),
 
   toggle('button_prompts', 'Prompts', 'Saved prompt buttons', false),
 
@@ -143,6 +149,11 @@ export const NUMBERS = [
   number('cache_drop', 'Alerts', 'Cache drop, in points', 30, 10, 10, 90),
   number('speech_volume', 'Sounds', 'Speech volume', 80, 10, 10, 100, '', '%'),
   number('budget_usd', 'Alerts', 'Session budget', 10, 5, 1, 500, '$'),
+  number('pc_warn', 'PC', 'Yellow from', 50, 5, 1, 100, '', '%'),
+  number('pc_high', 'PC', 'Red from', 70, 5, 1, 100, '', '%'),
+  number('pc_check_seconds', 'PC', 'Check every', 15, 5, 5, 120, '', 's'),
+  number('beep_once', 'Sounds', 'One beep from', 50, 5, 1, 100, '', '%'),
+  number('beep_twice', 'Sounds', 'Two beeps from', 60, 5, 1, 100, '', '%'),
 ] as const
 
 const choice = <K extends string>(
@@ -152,6 +163,23 @@ const choice = <K extends string>(
   value: string,
   options: readonly { value: string; label: string }[],
 ) => ({ key, section, label, value, options })
+
+// The PC bars' own colors, apart from the Claude usage bars' theme.
+export const PC_PALETTE: Record<string, string> = {
+  green: '#3b9150',
+  blue: '#2f7de1',
+  teal: '#0d9488',
+  violet: '#8b5cf6',
+  gray: '#808080',
+  yellow: '#e0a800',
+  orange: '#ea7317',
+  red: '#e5484d',
+  pink: '#d9578c',
+}
+const PC_COLORS = Object.keys(PC_PALETTE).map(value => ({
+  value,
+  label: value[0]?.toUpperCase() + value.slice(1),
+}))
 
 export const CHOICES = [
   choice('theme', 'Look', 'Color theme', 'default', [
@@ -176,6 +204,9 @@ export const CHOICES = [
     { value: 'full', label: 'Full' },
     { value: 'short', label: 'Short' },
   ]),
+  choice('pc_color_normal', 'PC', 'Color below yellow', 'green', PC_COLORS),
+  choice('pc_color_warn', 'PC', 'Yellow color', 'yellow', PC_COLORS),
+  choice('pc_color_high', 'PC', 'Red color', 'red', PC_COLORS),
   choice('voice', 'Sounds', 'Voice', 'default', [
     { value: 'default', label: 'Windows default' },
     { value: 'Microsoft David Desktop', label: 'David' },
@@ -348,10 +379,19 @@ export const settle = (options: PluginOptions, prefs: Prefs): Settings => {
     ...all,
     max_agents: Math.round(all.max_agents),
     high_percent: Math.max(all.warn_percent, all.high_percent),
+    pc_high: Math.max(all.pc_warn, all.pc_high),
+    beep_twice: Math.max(all.beep_once, all.beep_twice),
     rows: cleanRows(all.row_order),
     colors: all.theme === 'custom' ? custom : (THEMES[all.theme] ?? custom),
   }
 }
+
+// Each first level of a pair never goes above the second.
+const PAIRS: readonly [NumberKey, NumberKey][] = [
+  ['warn_percent', 'high_percent'],
+  ['pc_warn', 'pc_high'],
+  ['beep_once', 'beep_twice'],
+]
 
 // The next multiple of the step, in range, with warning never above high.
 export const stepped = (
@@ -366,8 +406,10 @@ export const stepped = (
     direction > 0
       ? Math.floor(set[key] / step) * step + step
       : Math.ceil(set[key] / step) * step - step
-  const low = key === 'high_percent' ? set.warn_percent : row.min
-  const top = key === 'warn_percent' ? set.high_percent : row.max
+  const below = PAIRS.find(([, upper]) => upper === key)?.[0]
+  const above = PAIRS.find(([lower]) => lower === key)?.[1]
+  const low = below === undefined ? row.min : set[below]
+  const top = above === undefined ? row.max : set[above]
   return Math.max(low, Math.min(top, next))
 }
 
