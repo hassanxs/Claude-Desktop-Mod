@@ -144,6 +144,7 @@ const engine = (on: On, stored: Record<string, unknown> = {}) => {
     stopped: [] as string[],
     commands: [] as string[],
     gitRuns: [] as (readonly string[])[],
+    gitAll: [] as (readonly string[])[],
     toasts: [] as string[],
     duringTool: undefined as (() => Promise<void>) | undefined,
   }
@@ -202,11 +203,25 @@ const engine = (on: On, stored: Record<string, unknown> = {}) => {
     return { value: undefined }
   })
   on('agent.list', () => ({ value: world.agents }))
-  on('vcs.detect', () => {
+  // A repository at /work, read from its files; trusted when it has a status.
+  on('fs.read', (_, e) => {
     if (world.isRemote) throw new Error('files are on another machine')
-    return world.copy
+    const copy = world.copy
+    // The engine makes paths whole: /work is D:\\work on Windows.
+    const path = e.path.replace(/\\/g, '/').replace(/^[A-Za-z]:/, '')
+    if (copy !== null && path === '/work/.git/HEAD') {
+      return {
+        value:
+          copy.branch === null
+            ? '0123456789abcdef0123456789abcdef01234567\n'
+            : `ref: refs/heads/${copy.branch}\n`,
+      }
+    }
+    throw new Error(`no such file: ${e.path}`)
   })
-  on('vcs.status', () => world.status)
+  on('session.root', () => ({
+    value: world.status.changes === undefined ? '/elsewhere' : '/work',
+  }))
   on('process.run', async (_, e) => {
     if (e.argv.join(' ').includes('USAGE_BAR_BEEP')) {
       world.beeps.push(Number(e.init?.env?.USAGE_BAR_BEEPS))
@@ -266,8 +281,28 @@ const engine = (on: On, stored: Record<string, unknown> = {}) => {
         },
       }
     }
-    world.gitRuns.push(e.argv)
+    world.gitAll.push(e.argv)
     if (world.isGitMissing) throw new Error('git not found')
+    const reply = (stdout: string) => ({
+      value: {
+        exitCode: 0,
+        stdout,
+        stderr: '',
+        isStdoutTruncated: false,
+        isStderrTruncated: false,
+      },
+    })
+    if (e.argv.includes('status')) {
+      return reply(
+        (world.status.changes ?? [])
+          .map(one => `${one.state === 'untracked' ? '??' : ' M'} ${one.path}\0`)
+          .join(''),
+      )
+    }
+    if (e.argv.includes('rev-list')) {
+      return reply(`${world.status.unpublished ?? 0}\n`)
+    }
+    world.gitRuns.push(e.argv)
     return {
       value: {
         exitCode: 0,
@@ -401,18 +436,39 @@ test('git runs only where the folder is trusted, and may fail', async ($, on) =>
     await untrusted.find({ type: 'Text', text: /^🌿 main$/ }),
   ).toBeDefined()
   await untrusted.unmount()
-  expect(world.gitRuns.length).toBe(0)
+  expect(world.gitAll.length).toBe(0)
 
-  // No git: the file count alone.
+  // No git: the branch still, read from the files, and no counts.
   world.status = CHANGES
   world.isGitMissing = true
   await clock.advance(60_000)
   const missing = await $.ui.mount({ ...BAND, surface: 'desktop' })
-  expect(
-    await missing.find({ type: 'Text', text: /^🌿 main · 3 files$/ }),
-  ).toBeDefined()
+  expect(await missing.find({ type: 'Text', text: /^🌿 main$/ })).toBeDefined()
   await missing.unmount()
-  expect(world.gitRuns.length).toBe(1)
+  expect(world.gitAll.length).toBe(1)
+
+  // With git: every git run is read-only, and uses the safe options.
+  world.isGitMissing = false
+  await clock.advance(60_000)
+  for (const argv of world.gitAll) {
+    expect(argv.slice(0, 6)).toEqual([
+      'git',
+      '--no-optional-locks',
+      '-c',
+      'core.fsmonitor=false',
+      '-c',
+      'core.untrackedCache=false',
+    ])
+    expect(['status', 'diff', 'rev-list']).toContain(argv[6])
+  }
+  // A detached HEAD: no branch name, and the counts stay.
+  world.copy = { ...REPO, branch: null }
+  await clock.advance(60_000)
+  const detached = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(
+    await detached.find({ type: 'Text', text: /^3 files \+120 −35$/ }),
+  ).toBeDefined()
+  await detached.unmount()
 
   // Out of reach: no branch, and the rest of the bar stays.
   world.isRemote = true

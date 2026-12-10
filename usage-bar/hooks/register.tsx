@@ -635,50 +635,146 @@ async function alertBudget(
   if (isOver !== wasOver) await update($, budgetAlerted, () => isOver)
 }
 
+// Paths as Windows or as everything else writes them, with `..` taken out.
+const separatorOf = (path: string) => (path.includes('\\') ? '\\' : '/')
+const isAbsolute = (path: string) => /^([a-z]:)?[\\/]/i.test(path)
+
+const normalPath = (path: string): string => {
+  const mark = separatorOf(path)
+  const kept: string[] = []
+  for (const part of path.split(/[\\/]+/)) {
+    if (part === '..' && kept.length > 1) kept.pop()
+    else if (part !== '.' && part !== '..') kept.push(part)
+  }
+  return kept.join(mark) || mark
+}
+
+const joinPath = (dir: string, name: string) =>
+  isAbsolute(name)
+    ? normalPath(name)
+    : normalPath(`${dir}${separatorOf(dir)}${name}`)
+
+const parentOf = (path: string) => {
+  const parts = normalPath(path).split(/[\\/]+/)
+  return parts.slice(0, -1).join(separatorOf(path)) || separatorOf(path)
+}
+
+// Whether `path` is `root` or a folder in it. Drive letters ignore case.
+const isInside = (path: string, root: string) => {
+  const fold = (one: string) => {
+    const clean = normalPath(one).replace(/[\\/]+$/, '')
+    return /^[a-z]:/i.test(clean) ? clean.toLowerCase() : clean
+  }
+  const inner = fold(path)
+  const outer = fold(root)
+  return inner === outer || inner.startsWith(`${outer}${separatorOf(outer)}`)
+}
+
+const branchOf = (head: string) =>
+  /^ref:\s*refs\/heads\/(.+?)\s*$/m.exec(head)?.[1] ?? null
+
+// Read from the `.git` folder's own files, from the session's folder up: no
+// program runs for it. A worktree's `.git` file points to its own folder.
+async function findRepo(
+  $: EngineInterface,
+  cwd: string,
+): Promise<{ root: string; mainRoot: string; branch: string | null } | null> {
+  const parts = normalPath(cwd).split(/[\\/]+/)
+  const mark = separatorOf(cwd)
+  for (let n = parts.length; n > 0; n--) {
+    const dir = parts.slice(0, n).join(mark) || mark
+    const dotGit = joinPath(dir, '.git')
+    const head = await $.fs.read(joinPath(dotGit, 'HEAD')).catch(() => undefined)
+    if (head !== undefined) return { root: dir, mainRoot: dir, branch: branchOf(head) }
+    const link = await $.fs.read(dotGit).catch(() => undefined)
+    const gitdir = /^gitdir:\s*(.+?)\s*$/m.exec(link ?? '')?.[1]
+    if (gitdir === undefined) continue
+    const own = joinPath(dir, gitdir)
+    const ownHead = await $.fs.read(joinPath(own, 'HEAD')).catch(() => undefined)
+    const common = (
+      await $.fs.read(joinPath(own, 'commondir')).catch(() => undefined)
+    )?.trim()
+    return {
+      root: dir,
+      // The main copy's `.git` folder sits in the main copy.
+      mainRoot: common ? parentOf(joinPath(own, common)) : dir,
+      branch: ownHead === undefined ? null : branchOf(ownHead),
+    }
+  }
+  return null
+}
+
+const GIT_SAFE = [
+  '--no-optional-locks',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'core.untrackedCache=false',
+] as const
+
+async function runGit(
+  $: EngineInterface,
+  cwd: string,
+  args: readonly string[],
+): Promise<string | undefined> {
+  const ran = await $.process
+    .run(['git', ...GIT_SAFE, ...args], { cwd, timeoutMs: GIT_TIMEOUT_MS })
+    .catch(() => undefined)
+  return ran !== undefined && ran.exitCode === 0 && !ran.isStdoutTruncated
+    ? ran.stdout
+    : undefined
+}
+
 async function readGit(
   $: EngineInterface,
   needsStatus: boolean,
   needsLines: boolean,
+  needsUnpublished: boolean,
 ): Promise<Git | null> {
-  const copy = await $.vcs.detect({ path: await $.session.cwd() })
-  if (copy === null) return null
-  const found: Git = { branch: copy.branch, root: copy.mainRoot ?? copy.root }
+  const cwd = await $.session.cwd()
+  const repo = await findRepo($, cwd)
+  if (repo === null) return null
+  const found: Git = { branch: repo.branch, root: repo.mainRoot }
   if (!needsStatus) return found
 
-  // Answered for a trusted workspace alone, so `git diff` runs in no other.
-  const status = await $.vcs.status({ path: copy.root })
-  if (status.changes === undefined) return found
-  found.files = status.changes.length
-  found.unpublished = status.unpublished
-  if (!needsLines || copy.vcs !== 'git' || found.files === 0) return found
+  // Git runs only in the folder the session works in, which Claude Code has the
+  // person trust first and runs Git in itself. A folder outside it gets none.
+  if (!isInside(cwd, await $.session.root())) return found
 
-  try {
-    const diff = await $.process.run(
-      [
-        'git',
-        '--no-optional-locks',
-        '-c',
-        'core.fsmonitor=false',
-        'diff',
-        '--no-ext-diff',
-        '--no-textconv',
-        '--numstat',
-        'HEAD',
-      ],
-      { cwd: copy.root, timeoutMs: GIT_TIMEOUT_MS },
-    )
-    if (diff.exitCode === 0 && !diff.isStdoutTruncated) {
-      found.added = 0
-      found.removed = 0
-      for (const line of diff.stdout.split('\n')) {
-        // A binary file's counts are `-`.
-        const [added, removed] = line.split('\t')
-        found.added += Number(added) || 0
-        found.removed += Number(removed) || 0
-      }
+  const status = await runGit($, cwd, [
+    'status',
+    '--porcelain=v1',
+    '-z',
+    '--no-renames',
+    '--ignore-submodules=all',
+  ])
+  if (status === undefined) return found
+  found.files = status.split('\0').filter(one => one.length > 3).length
+
+  if (needsUnpublished) {
+    // Commits that no remote-tracking branch holds.
+    const count = await runGit($, cwd, ['rev-list', '--count', 'HEAD', '--not', '--remotes'])
+    if (count !== undefined && /^\d+\s*$/.test(count)) found.unpublished = Number(count)
+  }
+
+  if (!needsLines || found.files === 0) return found
+  const diff = await runGit($, cwd, [
+    'diff',
+    '--no-ext-diff',
+    '--no-textconv',
+    '--ignore-submodules=all',
+    '--numstat',
+    'HEAD',
+  ])
+  if (diff !== undefined) {
+    found.added = 0
+    found.removed = 0
+    for (const line of diff.split('\n')) {
+      // A binary file's counts are `-`.
+      const [added, removed] = line.split('\t')
+      found.added += Number(added) || 0
+      found.removed += Number(removed) || 0
     }
-  } catch {
-    // Git is missing or too slow here: the file count stands by itself.
   }
   return found
 }
@@ -705,8 +801,10 @@ async function refreshGit(
       $,
       needsStatus,
       set.show_git && set.show_lines,
+      set.show_git && set.show_unpublished,
     ).catch(() => null)
-    await update($, git, () => found)
+    // The module may be gone by now: a late reading is not worth an error.
+    await update($, git, () => found).catch(() => undefined)
   } finally {
     busy.delete('git')
   }
