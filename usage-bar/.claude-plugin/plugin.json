@@ -1,6 +1,6 @@
 {
   "name": "usage-bar",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Shows usage limits, context, Git changes, the current turn and running agents above the message box",
   "author": { "name": "hassanxs" },
   "license": "MIT",

@@ -328,9 +328,9 @@ async function copyPrompt(
   text: string,
   surface: RenderSurface,
 ) {
-  const copied = await $.ui
-    .copy({ text, surface })
-    .catch(() => ({ isCopied: false }))
+  const copied = await $.ui.copy({ text, surface }).catch(() => ({
+    isCopied: false,
+  }))
   $.ui.toast(
     copied.isCopied
       ? 'Prompt copied. Paste it with Ctrl+V'
@@ -347,9 +347,7 @@ async function choosePrompt(
 ) {
   const set = await currentSettings($, options)
   if (set.prompt_action === 'copy') return copyPrompt($, text, surface)
-  const filled = await $.prompt
-    .fill({ text, mode: 'insert' })
-    .catch(() => undefined)
+  const filled = await $.prompt.fill({ text, mode: 'insert' }).catch(() => undefined)
   if (filled?.isFilled === true) return
   // Unanswered, it may be in the box already: a copy as well would mislead.
   if (filled?.refusal === 'unanswered') {
@@ -704,22 +702,21 @@ async function findRepo(
   return null
 }
 
-const GIT_SAFE = [
-  '--no-optional-locks',
-  '-c',
-  'core.fsmonitor=false',
-  '-c',
-  'core.untrackedCache=false',
-] as const
-
+// The three read-only git commands, each written out whole with the same
+// safe options: changed files, unpublished commits, and changed lines.
 async function runGit(
   $: EngineInterface,
   cwd: string,
-  args: readonly string[],
+  kind: 'status' | 'unpublished' | 'diff',
 ): Promise<string | undefined> {
-  const ran = await $.process
-    .run(['git', ...GIT_SAFE, ...args], { cwd, timeoutMs: GIT_TIMEOUT_MS })
-    .catch(() => undefined)
+  const how = { cwd, timeoutMs: GIT_TIMEOUT_MS }
+  const ran = await (
+    kind === 'status'
+      ? $.process.run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', 'status', '--porcelain=v1', '-z', '--no-renames', '--ignore-submodules=all'], how)
+      : kind === 'unpublished'
+        ? $.process.run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', 'rev-list', '--count', 'HEAD', '--not', '--remotes'], how)
+        : $.process.run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.untrackedCache=false', 'diff', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--numstat', 'HEAD'], how)
+  ).catch(() => undefined)
   return ran !== undefined && ran.exitCode === 0 && !ran.isStdoutTruncated
     ? ran.stdout
     : undefined
@@ -741,31 +738,18 @@ async function readGit(
   // person trust first and runs Git in itself. A folder outside it gets none.
   if (!isInside(cwd, await $.session.root())) return found
 
-  const status = await runGit($, cwd, [
-    'status',
-    '--porcelain=v1',
-    '-z',
-    '--no-renames',
-    '--ignore-submodules=all',
-  ])
+  const status = await runGit($, cwd, 'status')
   if (status === undefined) return found
   found.files = status.split('\0').filter(one => one.length > 3).length
 
   if (needsUnpublished) {
     // Commits that no remote-tracking branch holds.
-    const count = await runGit($, cwd, ['rev-list', '--count', 'HEAD', '--not', '--remotes'])
+    const count = await runGit($, cwd, 'unpublished')
     if (count !== undefined && /^\d+\s*$/.test(count)) found.unpublished = Number(count)
   }
 
   if (!needsLines || found.files === 0) return found
-  const diff = await runGit($, cwd, [
-    'diff',
-    '--no-ext-diff',
-    '--no-textconv',
-    '--ignore-submodules=all',
-    '--numstat',
-    'HEAD',
-  ])
+  const diff = await runGit($, cwd, 'diff')
   if (diff !== undefined) {
     found.added = 0
     found.removed = 0
@@ -990,9 +974,8 @@ async function refreshPc(
           ? shared
           : await readSystem($, need.cpu).catch(() => null)
       if (shared === undefined) {
-        await $.store
-          .set('pcSystem', { at: now, value: found })
-          .catch(() => undefined)
+        const value = { at: now, value: found }
+        await $.store.set('pcSystem', value).catch(() => undefined)
       }
       await update($, system, () => found)
     } finally {
@@ -1444,14 +1427,13 @@ export const register: Register = (on, options) => {
     const started = await next(e)
 
     // Without the command, the buttons still do it all.
-    await $.command
-      .register({
-        name: 'usage-bar',
-        description: 'Change the usage bar, or open its settings or details',
-        argumentHint: '[settings|details|compact|expand|show|hide|preset|list]',
-        immediate: true,
-      })
-      .catch(() => undefined)
+    const command = {
+      name: 'usage-bar',
+      description: 'Change the usage bar, or open its settings or details',
+      argumentHint: '[settings|details|compact|expand|show|hide|preset|list]',
+      immediate: true as const,
+    }
+    await $.command.register(command).catch(() => undefined)
     await loadChoices($)
     // A reload mid-session may already have a reading to keep.
     await saveLimits($, (await $.session.usage()).rateLimits)
@@ -2733,9 +2715,10 @@ export const register: Register = (on, options) => {
                   plain
                   dimColor
                   onPress={async press => {
-                    const copied = await $.ui
-                      .copy({ text: cwd, surface: press.surface })
-                      .catch(() => ({ isCopied: false }))
+                    const target = { text: cwd, surface: press.surface }
+                    const copied = await $.ui.copy(target).catch(() => ({
+                      isCopied: false,
+                    }))
                     $.ui.toast(
                       copied.isCopied
                         ? 'Folder path copied'
