@@ -68,14 +68,15 @@ export type Gpu = {
   temperature: number
 }
 
+export type Disk = { drive: string; total: number; free: number }
+
 export type System = {
   /** CPU use, 0 to 100; absent where it was not asked for. */
   cpu?: number
   ramUsed: number
   ramTotal: number
-  drive: string
-  diskFree: number
-  diskTotal: number
+  /** Every fixed drive Windows had ready, in its order. */
+  disks: Disk[]
 }
 
 export type Category = { name: string; tokens: number }

@@ -118,6 +118,8 @@ const engine = (on: On, stored: Record<string, unknown> = {}) => {
     isCopyRefused: false,
     isPcBroken: false,
     cpu: 37,
+    drives:
+      'C,500090007552,128777031680\r\nD,1021622349824,162459312128\r\nE,2000381014016,1800342912614\r\n',
     gpuLine: '12, 2048, 8192, 47.97',
     beeps: [] as number[],
     beepSounds: new Set<string>(),
@@ -255,9 +257,9 @@ const engine = (on: On, stored: Record<string, unknown> = {}) => {
           stdout:
             e.argv[0] === 'nvidia-smi'
               ? `${world.gpuLine}\n`
-              : `32961912,10009712,1021622349824,162459312128,${
+              : `32961912,10009712,${
                   e.init?.env?.USAGE_BAR_CPU ? world.cpu : -1
-                }\r\n`,
+                }\r\n${world.drives}`,
           stderr: '',
           isStdoutTruncated: false,
           isStderrTruncated: false,
@@ -930,7 +932,8 @@ test('presets change what is shown and keep the look', async ($, on) => {
 
   await pane.press({ key: 'preset-Everything' })
   expect(await bar.find({ key: 'copy-path' })).toBeDefined()
-  expect(await bar.find({ type: 'Text', text: /^GPU$/ })).toBeDefined()
+  // With its own icon, now Everything shows every row icon.
+  expect(await bar.find({ type: 'Text', text: /^🎮 GPU$/ })).toBeDefined()
   expect(world.details).toEqual(['summary'])
 
   await pane.press({ key: 'preset-Balanced' })
@@ -1042,9 +1045,9 @@ test('Everything has an icon on every row, on every surface', async ($, on) => {
 
   // Each can be changed, all can be off, and Balanced is as it was before.
   await pane.press({ key: 'section-Icons' })
-  await pane.input({ key: 'text-icon_pc', text: '🎮' })
+  await pane.input({ key: 'text-icon_cpu', text: '🚀' })
   const bar = await $.ui.mount({ ...BUSY, surface: 'desktop' })
-  expect(await bar.find({ type: 'Text', text: /^🎮 CPU$/ })).toBeDefined()
+  expect(await bar.find({ type: 'Text', text: /^🚀 CPU$/ })).toBeDefined()
   await pane.press({ key: 'toggle-show_icons' })
   expect(await bar.find({ type: 'Text', text: ICONS })).toBe(undefined)
   await pane.press({ key: 'toggle-show_icons' })
@@ -1709,6 +1712,141 @@ test('CPU is asked of Windows only when it is wanted', async ($, on) => {
   await bar.unmount()
 })
 
+test('every PC reading has its own icon, on every surface', async ($, on) => {
+  const { world, clock } = engine(on, {
+    prefs: { ...PC_ALL, show_row_icons: true, disk_mode: 'all' },
+  })
+  world.cwd = 'D:\\Projects'
+  await $.session.start(START)
+  await clock.settle()
+  for (const surface of SURFACES) {
+    const bar = await $.ui.mount({ ...BAND, surface })
+    for (const text of [
+      /^💻 CPU$/,
+      /^🎮 GPU$/,
+      /^💾 GPU memory$/,
+      /^🌡️ GPU temp$/,
+      /^🧮 RAM$/,
+      /^💽 Disk C:$/,
+      /^💽 Disk D:$/,
+      /^💽 Disk E:$/,
+    ]) {
+      expect(await bar.find({ type: 'Text', text })).toBeDefined()
+    }
+    await bar.unmount()
+  }
+
+  // Each can be changed; with row icons off, none shows.
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'section-Icons' })
+  await pane.input({ key: 'text-icon_disk', text: '🗄️' })
+  const bar = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await bar.find({ type: 'Text', text: /^🗄️ Disk E:$/ })).toBeDefined()
+  await pane.press({ key: 'toggle-show_row_icons' })
+  expect(await bar.find({ type: 'Text', text: /^GPU$/ })).toBeDefined()
+  expect(
+    await bar.find({ type: 'Text', text: /💻|🎮|💾|🌡️|🧮|💽|🗄️/ }),
+  ).toBe(undefined)
+  await bar.unmount()
+  await pane.unmount()
+})
+
+test('disks: the project\'s drive, all of them, or the ones chosen', async ($, on) => {
+  const { world, clock, store } = engine(on, saved('show_disk'))
+  world.cwd = 'D:\\Projects'
+  await $.session.start(START)
+  await clock.settle()
+  const bar = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  const disks = async () =>
+    (await bar.findAll({ type: 'Text', text: /^Disk [A-Z]:$/ })).map(
+      one => one.text,
+    )
+
+  // As before: the drive this project is on.
+  expect(await disks()).toEqual(['Disk D:'])
+  expect(await bar.find({ type: 'Text', text: /^151 GB free$/ })).toBeDefined()
+
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'section-PC' })
+  await pane.select({ key: 'choice-disk_mode', value: 'all' })
+  expect(await disks()).toEqual(['Disk C:', 'Disk D:', 'Disk E:'])
+  expect(await bar.find({ type: 'Text', text: /^1677 GB free$/ })).toBeDefined()
+
+  // Chosen: it starts from the project's drive, and is never left with none.
+  await pane.select({ key: 'choice-disk_mode', value: 'chosen' })
+  expect(await disks()).toEqual(['Disk D:'])
+  expect((await pane.find({ key: 'drive-D' }))?.text).toContain('On')
+  expect((await pane.find({ key: 'drive-C' }))?.text).toContain('Off')
+  expect(await pane.find({ type: 'Text', text: /^E: 1863 GB$/ })).toBeDefined()
+  await pane.press({ key: 'drive-E' })
+  await pane.press({ key: 'drive-C' })
+  expect(await disks()).toEqual(['Disk C:', 'Disk D:', 'Disk E:'])
+  await pane.press({ key: 'drive-D' })
+  await pane.press({ key: 'drive-C' })
+  expect(await disks()).toEqual(['Disk E:'])
+  await pane.press({ key: 'drive-E' })
+  expect(await disks()).toEqual(['Disk E:'])
+  expect(JSON.parse(store.get('prefs') ?? '{}').disk_list).toBe('E')
+
+  // A drive this PC does not have is simply not shown.
+  store.set(
+    'prefs',
+    JSON.stringify({ show_disk: true, disk_mode: 'chosen', disk_list: 'Z,e,E,9' }),
+  )
+  await $.session.start(START)
+  expect(await disks()).toEqual(['Disk E:'])
+
+  // In words too.
+  await pane.press({ key: 'toggle-pc_bars' })
+  expect(
+    await bar.find({ type: 'Text', text: /^💻 E: 1677 of 1863 GB free$|^E: 1677 of 1863 GB free$/ }),
+  ).toBeDefined()
+  await pane.unmount()
+  await bar.unmount()
+})
+
+test('the drive list waits for a reading, and ignores an older version\'s', async ($, on) => {
+  const { world, clock, store } = engine(on, {
+    prefs: { disk_mode: 'chosen' },
+    // What 0.8.0 shared: one drive, in the old shape.
+    pcSystem: {
+      at: NOW,
+      value: {
+        ramUsed: 1,
+        ramTotal: 2,
+        drive: 'C',
+        diskFree: 1,
+        diskTotal: 2,
+      },
+    },
+  })
+  await $.session.start(START)
+  await clock.settle()
+  const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await pane.press({ key: 'section-PC' })
+  expect(
+    await pane.find({ type: 'Text', text: /^Turn on Disk space to find/ }),
+  ).toBeDefined()
+  await pane.press({ key: 'toggle-show_disk' })
+  await clock.settle()
+  // Read anew, not taken from the old shape.
+  expect(world.pcRuns.length).toBeGreaterThan(0)
+  expect(await pane.find({ key: 'drive-E' })).toBeDefined()
+  expect(JSON.parse(store.get('pcSystem') ?? '{}').value.disks.length).toBe(3)
+  await pane.unmount()
+})
+
+test('a PC with no fixed drive ready shows no disk, and the rest', async ($, on) => {
+  const { world, clock } = engine(on, saved('show_disk', 'show_ram'))
+  world.drives = ''
+  await $.session.start(START)
+  await clock.settle()
+  const bar = await $.ui.mount({ ...BAND, surface: 'desktop' })
+  expect(await bar.find({ type: 'Text', text: /^Disk/ })).toBe(undefined)
+  expect(await bar.find({ type: 'Text', text: /^RAM$/ })).toBeDefined()
+  await bar.unmount()
+})
+
 test('rows move, stop at the ends, and stay after a restart', async ($, on) => {
   engine(on)
   const pane = await $.ui.mount({ ...PANE, surface: 'desktop' })
@@ -2099,8 +2237,12 @@ test('PC checks run only when on and in the full view', async ($, on) => {
     }),
   ).toBeDefined()
   expect(
-    world.pcRuns.some(argv => argv.join(' ').includes("::new('D')")),
+    world.pcRuns.some(argv => argv.join(' ').includes('GetDrives()')),
   ).toBe(true)
+  // No part of the session's path goes in a command.
+  expect(world.pcRuns.some(argv => argv.join(' ').includes('Projects'))).toBe(
+    false,
+  )
 
   await bar.press({ key: 'toggle-view' })
   const before = world.pcRuns.length

@@ -12,6 +12,7 @@ import type {
   AgentLog,
   Alerted,
   Day,
+  Disk,
   Git,
   Gpu,
   LastTurn,
@@ -186,7 +187,7 @@ const gpu = atom({ plugin: 'usage-bar', key: 'gpu' } as const, null, {
 const system = atom(
   { plugin: 'usage-bar', key: 'system' } as const,
   null,
-  { shape: 'system-1' },
+  { shape: 'system-2' },
 )
 const breakdown = atom(
   { plugin: 'usage-bar', key: 'breakdown' } as const,
@@ -733,12 +734,11 @@ async function readGpu($: EngineInterface): Promise<Gpu | null> {
   return { use, memoryUsed, memoryTotal, temperature }
 }
 
+// Every fixed drive, so no part of the session's path goes in the command.
 async function readSystem(
   $: EngineInterface,
   hasCpu: boolean,
 ): Promise<System | null> {
-  // One letter and nothing else of the path goes in the command.
-  const drive = /^([a-z]):/i.exec(await $.session.cwd())?.[1] ?? 'C'
   const ran = await $.process.run(
     [
       'powershell.exe',
@@ -746,28 +746,37 @@ async function readSystem(
       '-NonInteractive',
       '-Command',
       '$o = Get-CimInstance Win32_OperatingSystem; ' +
-        `$d = [IO.DriveInfo]::new('${drive}'); ` +
         // The same in any Windows language, where counter names are not.
         '$c = -1; if ($env:USAGE_BAR_CPU) { $c = (Get-CimInstance ' +
         "Win32_PerfFormattedData_PerfOS_Processor -Filter 'Name=''_Total''')" +
         '.PercentProcessorTime }; ' +
-        "'{0},{1},{2},{3},{4}' -f $o.TotalVisibleMemorySize, $o.FreePhysicalMemory, " +
-        '$d.TotalSize, $d.AvailableFreeSpace, $c',
+        "'{0},{1},{2}' -f $o.TotalVisibleMemorySize, $o.FreePhysicalMemory, $c; " +
+        '[IO.DriveInfo]::GetDrives() | Where-Object { ' +
+        "$_.IsReady -and $_.DriveType -eq 'Fixed' } | ForEach-Object { " +
+        "'{0},{1},{2}' -f $_.Name.Substring(0, 1), $_.TotalSize, $_.AvailableFreeSpace }",
     ],
     {
       env: { USAGE_BAR_CPU: hasCpu ? '1' : '' },
       timeoutMs: PC_TIMEOUT_MS,
     },
   )
-  const values = readNumbers(ran.stdout)
-  if (ran.exitCode !== 0 || !isWhole(values, 5)) return null
-  const [ramKb = 0, freeKb = 0, diskTotal = 0, diskFree = 0, cpu = -1] = values
+  const [first = '', ...rest] = ran.stdout.trim().split(/\r?\n/)
+  const values = readNumbers(first)
+  if (ran.exitCode !== 0 || !isWhole(values, 3)) return null
+  const [ramKb = 0, freeKb = 0, cpu = -1] = values
+  const disks: Disk[] = []
+  for (const line of rest) {
+    const found = /^([A-Za-z]),(\d+),(\d+)$/.exec(line.trim())
+    if (found === null) continue
+    const [, drive = '', total = '0', free = '0'] = found
+    if (Number(total) > 0) {
+      disks.push({ drive: drive.toUpperCase(), total: Number(total), free: Number(free) })
+    }
+  }
   return {
     ramUsed: (ramKb - freeKb) * 1024,
     ramTotal: ramKb * 1024,
-    drive: drive.toUpperCase(),
-    diskFree,
-    diskTotal,
+    disks,
     ...(cpu >= 0 ? { cpu: Math.min(100, cpu) } : {}),
   }
 }
@@ -804,17 +813,23 @@ const sharedGpu = (value: unknown): Gpu | null | undefined => {
 const sharedSystem = (value: unknown): System | null | undefined => {
   if (value === null) return null
   if (!isRecord(value)) return undefined
-  const { ramUsed, ramTotal, drive, diskFree, diskTotal, cpu } = value
-  if (![ramUsed, ramTotal, diskFree, diskTotal].every(isNumber)) return undefined
-  if (typeof drive !== 'string' || (cpu !== undefined && !isNumber(cpu))) {
-    return undefined
+  const { ramUsed, ramTotal, disks, cpu } = value
+  if (![ramUsed, ramTotal].every(isNumber)) return undefined
+  if (cpu !== undefined && !isNumber(cpu)) return undefined
+  // An older version's reading, of one drive, is no use: read anew.
+  if (!Array.isArray(disks)) return undefined
+  const kept: Disk[] = []
+  for (const one of disks as unknown[]) {
+    if (!isRecord(one)) return undefined
+    const { drive, total, free } = one
+    if (typeof drive !== 'string' || !/^[A-Z]$/.test(drive)) return undefined
+    if (!isNumber(total) || !isNumber(free)) return undefined
+    kept.push({ drive, total, free })
   }
   return {
     ramUsed,
     ramTotal,
-    drive,
-    diskFree,
-    diskTotal,
+    disks: kept,
     ...(cpu === undefined ? {} : { cpu }),
   } as System
 }
@@ -842,7 +857,6 @@ async function refreshPc(
   const need = pcNeeds(set, await read($, isCompact))
   const now = await $.clock.now()
   const maxAge = set.pc_check_seconds * 1000
-  const drive = /^([a-z]):/i.exec(await $.session.cwd())?.[1]?.toUpperCase() ?? 'C'
 
   if (need.gpu && !busy.has('gpu')) {
     busy.add('gpu')
@@ -867,11 +881,10 @@ async function refreshPc(
       const saved = isForced
         ? undefined
         : sharedSystem(await freshShared($, 'pcSystem', now, maxAge))
-      // Another folder's drive, or one with no CPU when it is wanted, will not do.
+      // One with no CPU when it is wanted will not do.
       const shared =
         saved === undefined ||
-        (saved !== null &&
-          (saved.drive !== drive || (need.cpu && saved.cpu === undefined)))
+        (saved !== null && need.cpu && saved.cpu === undefined)
           ? undefined
           : saved
       const found =
@@ -1299,8 +1312,24 @@ const GIB = 1024 ** 3
 
 const gigabytes = (bytes: number) => (bytes / GIB).toFixed(0)
 
+// The session's own drive, for "This project's drive".
+const driveOf = (path: string) =>
+  /^([a-z]):/i.exec(path)?.[1]?.toUpperCase() ?? 'C'
+
+// What "Choose drives" shows before any is chosen: the session's own drive.
+const chosenDrives = (set: Settings, cwd: string) =>
+  set.disks.length > 0 ? set.disks : [driveOf(cwd)]
+
+const shownDisks = (set: Settings, pc: System, cwd: string): Disk[] =>
+  set.disk_mode === 'all'
+    ? pc.disks
+    : set.disk_mode === 'chosen'
+      ? pc.disks.filter(one => chosenDrives(set, cwd).includes(one.drive))
+      : pc.disks.filter(one => one.drive === driveOf(cwd))
+
 type PcItem = {
   key: string
+  icon: string
   label: string
   percent: number
   value?: string
@@ -1531,12 +1560,13 @@ export const register: Register = (on, options) => {
         read($, savedPrompts),
         read($, confirmDelete),
       ])
-      const [set, open, repo, named, cwd] = await Promise.all([
+      const [set, open, repo, named, cwd, found] = await Promise.all([
         currentSettings($, options),
         read($, section),
         read($, git),
         read($, projects),
         $.session.cwd(),
+        read($, system),
       ])
       const place = repo?.root ?? cwd
       const project = named[place] ?? {}
@@ -1894,9 +1924,49 @@ export const register: Register = (on, options) => {
               while it is on. Costs are estimates, not your bill.
             </Text>
           )}
+          {open === 'PC' && set.disk_mode === 'chosen' && (
+            <Box flexDirection="column" rowGap={1}>
+              <Text weight="semibold">Drives to show</Text>
+              {found === null || found.disks.length === 0 ? (
+                <Text size="footnote" dimColor>
+                  Turn on Disk space to find this PC's drives.
+                </Text>
+              ) : (
+                found.disks.map(one => {
+                  const isOn = chosenDrives(set, cwd).includes(one.drive)
+                  return line(
+                    `drive-${one.drive}`,
+                    `${one.drive}: ${gigabytes(one.total)} GB`,
+                    <Button
+                      key={`drive-${one.drive}`}
+                      label={isOn ? 'On' : 'Off'}
+                      variant={isOn ? 'primary' : 'secondary'}
+                      onPress={() =>
+                        changePrefs($, before => {
+                          const now = chosenDrives(settle(options, before), cwd)
+                          const next = now.includes(one.drive)
+                            ? now.filter(each => each !== one.drive)
+                            : [...now, one.drive]
+                          // None at all would read as "not chosen yet".
+                          return next.length === 0
+                            ? before
+                            : { ...before, disk_list: next.join(',') }
+                        })
+                      }
+                    />,
+                  )
+                })
+              )}
+              <Text size="footnote" dimColor>
+                Each PC keeps its own choice of letters. A drive that is not
+                there is left out.
+              </Text>
+            </Box>
+          )}
           {open === 'PC' && (
             <Text size="footnote" dimColor>
-              GPU items need an NVIDIA GPU. CPU, RAM and disk need Windows.
+              GPU items need an NVIDIA GPU. CPU, RAM and disks need Windows,
+              which lists fixed drives, not USB or network ones.
               Compact view checks only what can beep. Open sessions share
               readings. These colors and levels are for PC bars, not Claude
               usage. Beeps are in Sounds.
@@ -2388,15 +2458,32 @@ export const register: Register = (on, options) => {
 
     const pcItems = (): PcItem[] => [
       ...(set.show_cpu && pc?.cpu !== undefined
-        ? [{ key: 'cpu', label: 'CPU', percent: pc.cpu, detail: '' }]
+        ? [
+            {
+              key: 'cpu',
+              icon: set.icon_cpu,
+              label: 'CPU',
+              percent: pc.cpu,
+              detail: '',
+            },
+          ]
         : []),
       ...(set.show_gpu && card !== null
-        ? [{ key: 'gpu', label: 'GPU', percent: card.use, detail: '' }]
+        ? [
+            {
+              key: 'gpu',
+              icon: set.icon_gpu,
+              label: 'GPU',
+              percent: card.use,
+              detail: '',
+            },
+          ]
         : []),
       ...(set.show_gpu_memory && card !== null && card.memoryTotal > 0
         ? [
             {
               key: 'gpu-memory',
+              icon: set.icon_gpu_memory,
               label: 'GPU memory',
               percent: (card.memoryUsed / card.memoryTotal) * 100,
               detail: `${(card.memoryUsed / 1024).toFixed(1)} / ${(card.memoryTotal / 1024).toFixed(1)} GB`,
@@ -2408,6 +2495,7 @@ export const register: Register = (on, options) => {
         ? [
             {
               key: 'gpu-temp',
+              icon: set.icon_gpu_temp,
               label: 'GPU temp',
               percent: card.temperature,
               value: `${Math.round(card.temperature)}°C`,
@@ -2419,21 +2507,21 @@ export const register: Register = (on, options) => {
         ? [
             {
               key: 'ram',
+              icon: set.icon_ram,
               label: 'RAM',
               percent: (pc.ramUsed / pc.ramTotal) * 100,
               detail: `${gigabytes(pc.ramUsed)} / ${gigabytes(pc.ramTotal)} GB`,
             },
           ]
         : []),
-      ...(set.show_disk && pc !== null && pc.diskTotal > 0
-        ? [
-            {
-              key: 'disk',
-              label: `Disk ${pc.drive}:`,
-              percent: (1 - pc.diskFree / pc.diskTotal) * 100,
-              detail: `${gigabytes(pc.diskFree)} GB free`,
-            },
-          ]
+      ...(set.show_disk && pc !== null
+        ? shownDisks(set, pc, cwd).map(one => ({
+            key: `disk-${one.drive}`,
+            icon: set.icon_disk,
+            label: `Disk ${one.drive}:`,
+            percent: (1 - one.free / one.total) * 100,
+            detail: `${gigabytes(one.free)} GB free`,
+          }))
         : []),
     ]
 
@@ -2781,7 +2869,7 @@ export const register: Register = (on, options) => {
           const items = pcItems()
           return items.length === 0 ? null : (
             <Box flexDirection="row" flexWrap="wrap" columnGap={3}>
-              {items.map((one, index) => (
+              {items.map(one => (
                 <Box
                   key={`pc-${one.key}`}
                   flexDirection="row"
@@ -2789,7 +2877,7 @@ export const register: Register = (on, options) => {
                   columnGap={1}
                 >
                   <Text size={size}>
-                    {index === 0 ? `${rowIcon(set.icon_pc)}${one.label}` : one.label}
+                    {`${rowIcon(one.icon)}${one.label}`}
                   </Text>
                   {bar(one.percent, one.label, 60, pcFill)}
                   <Text size={size} tabular>
@@ -2822,9 +2910,10 @@ export const register: Register = (on, options) => {
             ? [`RAM ${gigabytes(pc.ramUsed)} / ${gigabytes(pc.ramTotal)} GB`]
             : []),
           ...(set.show_disk && pc !== null
-            ? [
-                `${pc.drive}: ${gigabytes(pc.diskFree)} of ${gigabytes(pc.diskTotal)} GB free`,
-              ]
+            ? shownDisks(set, pc, cwd).map(
+                one =>
+                  `${one.drive}: ${gigabytes(one.free)} of ${gigabytes(one.total)} GB free`,
+              )
             : []),
         ])
       },

@@ -204,6 +204,11 @@ export const CHOICES = [
     { value: 'full', label: 'Full' },
     { value: 'short', label: 'Short' },
   ]),
+  choice('disk_mode', 'PC', 'Disks', 'current', [
+    { value: 'current', label: "This project's drive" },
+    { value: 'all', label: 'All drives' },
+    { value: 'chosen', label: 'Choose drives' },
+  ]),
   choice('pc_color_normal', 'PC', 'Color below yellow', 'green', PC_COLORS),
   choice('pc_color_warn', 'PC', 'Yellow color', 'yellow', PC_COLORS),
   choice('pc_color_high', 'PC', 'Red color', 'red', PC_COLORS),
@@ -253,7 +258,13 @@ export const TEXTS = [
   text('icon_recent', 'Recent turns icon', '📜', 'icon'),
   text('icon_tools', 'Tool totals icon', '🔧', 'icon'),
   text('icon_today', "Today's totals icon", '📊', 'icon'),
-  text('icon_pc', 'PC icon', '💻', 'icon'),
+  text('icon_pc', 'PC icon, in words', '💻', 'icon'),
+  text('icon_cpu', 'CPU icon', '💻', 'icon'),
+  text('icon_gpu', 'GPU icon', '🎮', 'icon'),
+  text('icon_gpu_memory', 'GPU memory icon', '💾', 'icon'),
+  text('icon_gpu_temp', 'GPU temp icon', '🌡️', 'icon'),
+  text('icon_ram', 'RAM icon', '🧮', 'icon'),
+  text('icon_disk', 'Disk icon', '💽', 'icon'),
   text('icon_prompts', 'Saved prompts icon', '📝', 'icon'),
   text('label_context', 'Context label', 'Context', 'label'),
   text('label_five_hour', '5-hour label', '5-hour', 'label'),
@@ -286,6 +297,8 @@ export type Settings = Record<ToggleKey, boolean> &
   Record<NumberKey, number> &
   Record<ChoiceKey | TextKey, string> & {
     rows: RowId[]
+    /** The drives chosen to show, as letters; empty until one is chosen. */
+    disks: string[]
     colors: { normal: string; warn: string; high: string }
   }
 
@@ -325,6 +338,19 @@ export const cleanRows = (value: unknown): RowId[] => {
   return [...new Set<RowId>([...known, ...ROWS.map(one => one.id)])]
 }
 
+// Drive letters, each once, in the order given.
+export const cleanDrives = (value: unknown): string[] =>
+  typeof value === 'string'
+    ? [
+        ...new Set(
+          value
+            .toUpperCase()
+            .split(',')
+            .filter(one => /^[A-Z]$/.test(one)),
+        ),
+      ]
+    : []
+
 // Keeps the settings with a usable value, and drops anything else.
 export const cleanPrefs = (value: unknown): Prefs => {
   const clean: Prefs = {}
@@ -351,6 +377,9 @@ export const cleanPrefs = (value: unknown): Prefs => {
   if (typeof given.row_order === 'string') {
     clean.row_order = cleanRows(given.row_order).join(',')
   }
+  if (typeof given.disk_list === 'string') {
+    clean.disk_list = cleanDrives(given.disk_list).join(',')
+  }
   return clean
 }
 
@@ -367,8 +396,9 @@ export const settle = (options: PluginOptions, prefs: Prefs): Settings => {
     ...DEFAULTS,
     ...cleanPrefs(options),
     ...cleanPrefs(prefs),
-  } as Record<string, unknown> as Omit<Settings, 'rows' | 'colors'> & {
+  } as Record<string, unknown> as Omit<Settings, 'rows' | 'colors' | 'disks'> & {
     row_order?: string
+    disk_list?: string
   }
   const custom = {
     normal: all.color_normal,
@@ -382,6 +412,7 @@ export const settle = (options: PluginOptions, prefs: Prefs): Settings => {
     pc_high: Math.max(all.pc_warn, all.pc_high),
     beep_twice: Math.max(all.beep_once, all.beep_twice),
     rows: cleanRows(all.row_order),
+    disks: cleanDrives(all.disk_list),
     colors: all.theme === 'custom' ? custom : (THEMES[all.theme] ?? custom),
   }
 }

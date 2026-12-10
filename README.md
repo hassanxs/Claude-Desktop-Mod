@@ -20,8 +20,9 @@ Anthropic.
 - **Agents:** a row for each active agent, with its time, tokens, model, token
   graph, estimated cost and progress.
 - **Git:** branch, changes and unpublished commits.
-- **PC:** CPU, GPU, GPU memory, GPU temperature, RAM and disk as bars. They have
-  their own colors and levels, green, yellow and red by default.
+- **PC:** CPU, GPU, GPU memory, GPU temperature, RAM and disks as bars, each with
+  its own icon. They have their own colors and levels, green, yellow and red by
+  default. Show the project's drive, every drive, or the drives you choose.
 - **Alerts:** in-app pop-ups, and on Windows, notifications, sounds and speech.
   CPU, GPU, GPU memory and RAM can beep once at one level and twice at a higher
   one. Each level is yours to set.
